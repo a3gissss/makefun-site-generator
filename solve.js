@@ -739,12 +739,14 @@ class TooBig extends Error {}
  * tree that read nothing from R or from a loop outside them are the same for every render of the build: each such
  * run is rendered once, on first use, and kept.
  */
-function compile(templates, name, kind, statics) {
+function compile(templates, name, kind, statics, memoFor) {
   const dyn = KIND_ROOTS[kind];
   let ids = 0;
   let size = 0;
   let genSize = 0;
   const consts = [];
+  const cacheVars = [];
+  const memos = [];
 
   // env: [{ name, id }] innermost last. Returns { expr, ref } (ref: the outermost frame index the path reads, -1 for a
   // kind root, Infinity for nothing that varies).
@@ -801,6 +803,25 @@ function compile(templates, name, kind, statics) {
     return ref;
   }
 
+  // Whether a for body at frame `d` reads nothing but its own element, its inner loops and what is the same for the
+  // whole build (no kind root, no outer frame, not its own `loop`): then its output follows from the element alone.
+  function keyable(nodes, env, depth, d) {
+    for (const n of nodes) {
+      if (++size > BUDGET) throw new TooBig();
+      if (n.kind === 'var' || n.kind === 'raw' || n.kind === 'if' || n.kind === 'for') {
+        const { ref } = pathExpr(n.path, env);
+        if (ref < d || (ref === d && n.path[0] === 'loop')) return false;
+      }
+      if (n.kind === 'if' && !(keyable(n.then, env, depth, d) && (n.else === null || keyable(n.else, env, depth, d)))) return false;
+      if (n.kind === 'for' && !keyable(n.body, [...env, { name: n.name, id: -1 }], depth, d)) return false;
+      if (n.kind === 'include') {
+        const t = templates.get(n.name);
+        if (t !== undefined && depth < INCLUDE_DEPTH && !keyable(t, env, depth + 1, d)) return false;
+      }
+    }
+    return true;
+  }
+
   // Code that appends `nodes` to `o`. With `cache`, each run of nodes that varies with nothing outside it (and is
   // more than text) becomes a kept string.
   function gen(nodes, env, depth, cache) {
@@ -813,6 +834,7 @@ function compile(templates, name, kind, statics) {
         if (text !== '') code += `o += ${JSON.stringify(text)};\n`;
       } else {
         const c = consts.length;
+        cacheVars.push(`C${c}`);
         consts.push(`function c${c}() { let o = '';\n${gen(run, [], depth, false)}return o; }`);
         code += `o += (C${c} ??= c${c}());\n`;
       }
@@ -849,7 +871,16 @@ function compile(templates, name, kind, statics) {
           const id = ids++;
           const xs = pathExpr(n.path, env).expr;
           const inner = [...env, { name: n.name, id }];
-          code += `{ const a${id} = ${xs}; if (Array.isArray(a${id})) { const n${id} = a${id}.length; for (let k${id} = 0; k${id} < n${id}; k${id}++) { const x${id} = a${id}[k${id}];\n${gen(n.body, inner, depth, cache)}} } }\n`;
+          size = 0;
+          if (cache && keyable(n.body, inner, depth, env.length)) {
+            // Each element's output is rendered once per build and kept, whichever page lists it.
+            const mi = memos.length;
+            memos.push(memoFor(n, depth));
+            consts.push(`function b${id}(x${id}) { let o = '';\n${gen(n.body, inner, depth, true)}return o; }`);
+            code += `{ const a${id} = ${xs}; if (Array.isArray(a${id})) { const n${id} = a${id}.length; const M${id} = MEMO[${mi}]; for (let k${id} = 0; k${id} < n${id}; k${id}++) { const x${id} = a${id}[k${id}]; let s${id} = M${id}.get(x${id}); if (s${id} === undefined) { s${id} = b${id}(x${id}); M${id}.set(x${id}, s${id}); } o += s${id}; } } }\n`;
+            break;
+          }
+          code +=`{ const a${id} = ${xs}; if (Array.isArray(a${id})) { const n${id} = a${id}.length; for (let k${id} = 0; k${id} < n${id}; k${id}++) { const x${id} = a${id}[k${id}];\n${gen(n.body, inner, depth, cache)}} } }\n`;
           break;
         }
         case 'include': {
@@ -864,8 +895,8 @@ function compile(templates, name, kind, statics) {
   }
 
   const body = gen(templates.get(name), [], 0, true);
-  const src = `"use strict";\nlet ${consts.map((_, c) => `C${c}`).join(', ') || '_'};\n${consts.join('\n')}\nreturn function render(R) { let o = '';\n${body}return o; };`;
-  return new Function('S', 'esc', 'txt', 'truthy', 'get', 'LOOP_OBJ', src)(statics, esc, txt, truthy, get, LOOP_OBJ);
+  const src = `"use strict";\nlet ${cacheVars.join(', ') || '_'};\n${consts.join('\n')}\nreturn function render(R) { let o = '';\n${body}return o; };`;
+  return new Function('S', 'esc', 'txt', 'truthy', 'get', 'LOOP_OBJ', 'MEMO', src)(statics, esc, txt, truthy, get, LOOP_OBJ, memos);
 }
 
 // ---------------------------------------------------------------- the build
@@ -1056,13 +1087,22 @@ export function run(input) {
   const S = { site, tags: allTags, recent };
 
   const compiled = new Map();
+  // Kept loop-body outputs, by for node and include depth, shared by every layout of this build.
+  const memoRoots = new Map();
+  const memoFor = (node, depth) => {
+    let byDepth = memoRoots.get(node);
+    if (byDepth === undefined) memoRoots.set(node, (byDepth = new Map()));
+    let m = byDepth.get(depth);
+    if (m === undefined) byDepth.set(depth, (m = new Map()));
+    return m;
+  };
   const render = (name, kind, R) => {
     if (!templates.has(name)) return null;
     const key = `${kind} ${name}`;
     let fn = compiled.get(key);
     if (fn === undefined) {
       try {
-        fn = compile(templates, name, kind, S);
+        fn = compile(templates, name, kind, S, memoFor);
       } catch (err) {
         if (!(err instanceof TooBig)) throw err;
         const nodes = templates.get(name);
