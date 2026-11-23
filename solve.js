@@ -266,24 +266,41 @@ function findSingleStar(s, from) {
 const WS_RE = /\s/;
 const STRUCT_G = /[\\`*[]/g;
 
+const UNESC_G = /&(?:amp|lt|gt|quot|#39);/g;
+const UNESC_TO = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+const unescOne = (e) => UNESC_TO[e];
+
 /** `s` rendered inline, its pieces pushed onto `P`; `link(target)` is a link's href. */
 function inline(s, link, P) {
+  inl(esc(s), link, P);
+}
+
+/**
+ * Inline rendering of `s` already HTML-escaped. Escaping turns & < > " ' into entities, which hold none of the
+ * characters the inline rules look for (\ ` * [ ] ( ) and whitespace), so every rule finds what it finds in the raw
+ * text; the one rule that reads an escaped character is a backslash before ">", now "\&gt;". Text between the
+ * structural characters is pushed as it is.
+ */
+function inl(s, link, P) {
   let i = 0;
   const n = s.length;
   while (i < n) {
-    // Text up to the next \ ` * or [ is only escaped.
     STRUCT_G.lastIndex = i;
     const m = STRUCT_G.exec(s);
     const j = m === null ? n : m.index;
     if (j > i) {
-      P.push(esc(j - i === n ? s : s.slice(i, j)));
+      P.push(j - i === n ? s : s.slice(i, j));
       i = j;
       if (i === n) break;
     }
     const c = s.charCodeAt(i);
     if (c === 92) {
-      if (i + 1 < n && isEscapable(s.charCodeAt(i + 1))) {
-        P.push(s.charCodeAt(i + 1) === 62 ? '&gt;' : s[i + 1]);
+      const d = s.charCodeAt(i + 1);
+      if (d === 38 && s.startsWith('&gt;', i + 1)) {
+        P.push('&gt;');
+        i += 5;
+      } else if (i + 1 < n && isEscapable(d)) {
+        P.push(s[i + 1]);
         i += 2;
       } else {
         P.push('\\');
@@ -292,7 +309,7 @@ function inline(s, link, P) {
     } else if (c === 96) {
       const k = s.indexOf('`', i + 1);
       if (k > i + 1) {
-        P.push('<code>', esc(s.slice(i + 1, k)), '</code>');
+        P.push('<code>', s.slice(i + 1, k), '</code>');
         i = k + 1;
       } else {
         P.push('`');
@@ -303,7 +320,7 @@ function inline(s, link, P) {
         const k = findUnescaped(s, '**', i + 2);
         if (k > i + 2) {
           P.push('<strong>');
-          inline(s.slice(i + 2, k), link, P);
+          inl(s.slice(i + 2, k), link, P);
           P.push('</strong>');
           i = k + 2;
         } else {
@@ -314,7 +331,7 @@ function inline(s, link, P) {
         const k = findSingleStar(s, i + 1);
         if (k > i + 1) {
           P.push('<em>');
-          inline(s.slice(i + 1, k), link, P);
+          inl(s.slice(i + 1, k), link, P);
           P.push('</em>');
           i = k + 1;
         } else {
@@ -329,8 +346,10 @@ function inline(s, link, P) {
       if (e > k + 2) {
         const target = s.slice(k + 2, e);
         if (!WS_RE.test(target)) {
-          P.push('<a href="', esc(link(target)), '">');
-          inline(s.slice(i + 1, k), link, P);
+          const raw = target.indexOf('&') === -1 ? target : target.replace(UNESC_G, unescOne);
+          const href = link(raw);
+          P.push('<a href="', href === raw ? target : esc(href), '">');
+          inl(s.slice(i + 1, k), link, P);
           P.push('</a>');
           i = e + 1;
           continue;
