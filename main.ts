@@ -6,7 +6,6 @@ import { openSync, readFileSync, writeSync, closeSync } from 'node:fs';
 import { setFlagsFromString } from 'node:v8';
 
 setFlagsFromString('--no-incremental-marking');
-setFlagsFromString('--single-threaded-gc');
 
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
 
